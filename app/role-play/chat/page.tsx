@@ -54,7 +54,6 @@ import "./roleplay.css";
 
 type VoiceType = "professional" | "calm" | "formal" | "neutral";
 type Phase = "idle" | "listening" | "thinking" | "speaking";
-type Connection = "connecting" | "online" | "offline";
 type InputVia = "voice" | "text";
 
 interface Correction {
@@ -133,6 +132,9 @@ type SRConstructor = new () => SRInstance;
 // ============================================
 
 const REPLY_TIMEOUT_MS = 45_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const INITIAL_GREETING_ID = "greeting-0";
+const MUTE_KEY = "rp_tts_muted";
 const BAR_COUNT = 28;
 const HALF_BARS = BAR_COUNT / 2;
 
@@ -211,6 +213,24 @@ const formatClock = (ms: number) => {
 };
 
 const subscribeNoop = () => () => {};
+
+const buildGreeting = (r: Role) =>
+  `Hello 👋 I am your ${r.title}. ${r.scenario} Let's begin our conversation.`;
+
+// "voice off" preference, shared via localStorage (SSR-safe through useSyncExternalStore)
+const muteListeners = new Set<() => void>();
+const subscribeMute = (listener: () => void) => {
+  muteListeners.add(listener);
+  return () => {
+    muteListeners.delete(listener);
+  };
+};
+const readMuted = () =>
+  typeof window !== "undefined" && localStorage.getItem(MUTE_KEY) === "1";
+const writeMuted = (value: boolean) => {
+  localStorage.setItem(MUTE_KEY, value ? "1" : "0");
+  muteListeners.forEach((listener) => listener());
+};
 
 function getRecognitionCtor(): SRConstructor | null {
   if (typeof window === "undefined") return null;
@@ -362,11 +382,15 @@ function RoleplayChat() {
     () => true
   );
 
+  const muted = useSyncExternalStore(subscribeMute, readMuted, () => false);
+
   // ---------- state ----------
-  const [started, setStarted] = useState(false);
-  const [sessionStart, setSessionStart] = useState<number | null>(null);
+  // the session starts as soon as you land here from the roles list
+  const [sessionStart, setSessionStart] = useState<number | null>(() => Date.now());
   const [endedAt, setEndedAt] = useState<number | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<Message[]>(() => [
+    { id: INITIAL_GREETING_ID, role: "bot", content: "", streaming: true },
+  ]);
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<InputVia>("voice");
   const [holding, setHolding] = useState(false);
@@ -374,8 +398,8 @@ function RoleplayChat() {
   const [liveText, setLiveText] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
-  const [muted, setMuted] = useState(false);
-  const [connection, setConnection] = useState<Connection>("connecting");
+  // consecutive failed connection attempts (0 = fine)
+  const [connectFailures, setConnectFailures] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [limitReached, setLimitReached] = useState(false);
   const [showSummary, setShowSummary] = useState(false);
@@ -386,13 +410,14 @@ function RoleplayChat() {
 
   // ---------- refs (read inside long-lived listeners) ----------
   const roleRef = useRef(role);
-  const startedRef = useRef(false);
   const limitRef = useRef(false);
   const summaryOpenRef = useRef(false);
-  const mutedRef = useRef(false);
   const isProcessingRef = useRef(false);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const connectingRef = useRef<Promise<WebSocket> | null>(null);
+  const disposedRef = useRef(false);
+  const retryAttemptRef = useRef(0);
   const pendingRef = useRef<PendingReply | null>(null);
   const replyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const greetTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -484,7 +509,7 @@ function RoleplayChat() {
     const token = ++speakTokenRef.current;
     synth.cancel();
 
-    if (mutedRef.current) {
+    if (readMuted()) {
       setSpeakingId(null);
       return;
     }
@@ -658,52 +683,100 @@ function RoleplayChat() {
   );
 
   // ============================================
-  // SOCKET: CONNECTION (+ auto reconnect)
+  // SOCKET: CONNECTION (opened on demand)
+  // --------------------------------------------
+  // Servers and proxies may close an idle socket, or close it after each
+  // reply. That is not an error: we just open a fresh socket the next time
+  // one is needed. Only a connection *attempt* that fails counts as offline.
   // ============================================
 
-  useEffect(() => {
-    let disposed = false;
-    let attempt = 0;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  const ensureSocket = useCallback((): Promise<WebSocket> => {
+    const current = socketRef.current;
+    if (current && current.readyState === WebSocket.OPEN) {
+      return Promise.resolve(current);
+    }
+    if (connectingRef.current) return connectingRef.current;
 
-    const connect = () => {
+    const attempt = new Promise<WebSocket>((resolve, reject) => {
       let socket: WebSocket;
       try {
         socket = chatbotService.createRoleplaySocket();
-      } catch {
-        setConnection("offline");
+      } catch (err) {
+        reject(err);
         return;
       }
 
       socketRef.current = socket;
-      setConnection("connecting");
+      let opened = false;
+
+      const openTimer = setTimeout(() => {
+        if (!opened) socket.close();
+      }, CONNECT_TIMEOUT_MS);
 
       socket.onopen = () => {
-        attempt = 0;
-        setConnection("online");
+        opened = true;
+        clearTimeout(openTimer);
+        retryAttemptRef.current = 0;
+        if (socketRef.current === socket) setConnectFailures(0);
+        resolve(socket);
       };
 
       socket.onmessage = (event) => handleSocketMessage(event.data);
 
       socket.onclose = () => {
-        if (socketRef.current === socket) socketRef.current = null;
-        if (disposed) return;
+        clearTimeout(openTimer);
+        if (!opened) reject(new Error("Could not connect"));
 
-        setConnection("offline");
-        failPending("Connection lost before the reply arrived.");
-        retryTimer = setTimeout(connect, Math.min(1000 * 2 ** attempt++, 10_000));
+        // a socket we already replaced, or dropped when leaving the page
+        if (socketRef.current !== socket) return;
+        socketRef.current = null;
+        if (disposedRef.current) return;
+
+        if (opened) {
+          // normal close – a reply still in flight on it is lost, though
+          failPending("The connection closed before the reply arrived.");
+        } else {
+          setConnectFailures((n) => n + 1);
+        }
       };
-    };
+    });
 
-    connect();
+    connectingRef.current = attempt;
+    const settle = () => {
+      if (connectingRef.current === attempt) connectingRef.current = null;
+    };
+    attempt.then(settle, settle);
+
+    return attempt;
+  }, [failPending, handleSocketMessage]);
+
+  // warm a socket up on arrival, close it on the way out
+  useEffect(() => {
+    disposedRef.current = false;
+    ensureSocket().catch(() => {});
 
     return () => {
-      disposed = true;
-      clearTimeout(retryTimer);
-      socketRef.current?.close();
+      disposedRef.current = true;
+      const socket = socketRef.current;
       socketRef.current = null;
+      connectingRef.current = null;
+      socket?.close();
     };
-  }, [handleSocketMessage, failPending]);
+  }, [ensureSocket]);
+
+  // only after a failed attempt: retry quietly in the background with backoff
+  useEffect(() => {
+    if (connectFailures === 0) return;
+
+    const delay = Math.min(2000 * 2 ** retryAttemptRef.current, 30_000);
+    retryAttemptRef.current += 1;
+
+    const timer = setTimeout(() => {
+      ensureSocket().catch(() => {});
+    }, delay);
+
+    return () => clearTimeout(timer);
+  }, [connectFailures, ensureSocket]);
 
   // ============================================
   // SEND
@@ -724,17 +797,12 @@ function RoleplayChat() {
         return false;
       }
 
-      const socket = socketRef.current;
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
-        showToast("Reconnecting… try again in a moment");
-        return false;
-      }
-
       stopSpeaking();
 
       const userId = uid();
       const botId = uid();
-      pendingRef.current = { userId, botId, text, streamed: "" };
+      const pending: PendingReply = { userId, botId, text, streamed: "" };
+      pendingRef.current = pending;
       stickToBottomRef.current = true;
 
       setMessages((prev) => [
@@ -744,27 +812,32 @@ function RoleplayChat() {
       ]);
       setProcessing(true);
 
-      try {
-        socket.send(
-          JSON.stringify({
-            role_title: roleRef.current.title,
-            user_input: text,
-          })
-        );
-      } catch {
-        failPending("Your message couldn't be sent.");
-        return true;
-      }
-
       clearTimeout(replyTimerRef.current);
       replyTimerRef.current = setTimeout(
         () => failPending("No reply came back in time."),
         REPLY_TIMEOUT_MS
       );
 
+      // reuses the open socket, or opens a fresh one first
+      ensureSocket()
+        .then((socket) => {
+          if (pendingRef.current !== pending) return;
+          socket.send(
+            JSON.stringify({
+              role_title: roleRef.current.title,
+              user_input: text,
+            })
+          );
+        })
+        .catch(() => {
+          if (pendingRef.current === pending) {
+            failPending("Couldn't reach the server. Check your connection and try again.");
+          }
+        });
+
       return true;
     },
-    [failPending, setProcessing, showToast, stopSpeaking]
+    [ensureSocket, failPending, setProcessing, showToast, stopSpeaking]
   );
 
   const retryReply = (botId: string) => {
@@ -978,7 +1051,7 @@ function RoleplayChat() {
   }, [finalize, showToast]);
 
   const startHold = useCallback(() => {
-    if (holdingRef.current || !startedRef.current || summaryOpenRef.current) return;
+    if (holdingRef.current || summaryOpenRef.current) return;
 
     if (limitRef.current) {
       setLimitReached(true);
@@ -1001,6 +1074,9 @@ function RoleplayChat() {
     if (!finalizedRef.current) return;
 
     stopSpeaking(); // barge-in
+
+    // open a socket while they talk, so sending on release is instant
+    ensureSocket().catch(() => {});
 
     holdingRef.current = true;
     holdStartRef.current = performance.now();
@@ -1025,7 +1101,7 @@ function RoleplayChat() {
     }
 
     void startMeter();
-  }, [showToast, startMeter, startRecognition, stopSpeaking]);
+  }, [ensureSocket, showToast, startMeter, startRecognition, stopSpeaking]);
 
   const releaseHold = useCallback(
     (cancel = false) => {
@@ -1061,16 +1137,30 @@ function RoleplayChat() {
   // SESSION FLOW
   // ============================================
 
-  const beginSession = useCallback(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
+  /** Fills the greeting placeholder after a short "typing" beat, then speaks it. */
+  const scheduleGreeting = useCallback(
+    (greetingId: string) => {
+      clearTimeout(greetTimerRef.current);
+      greetTimerRef.current = setTimeout(() => {
+        const greeting = buildGreeting(roleRef.current);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === greetingId
+              ? { ...m, content: greeting, streaming: false }
+              : m
+          )
+        );
+        // the "Start Roleplay" click on the roles list counts as the user
+        // gesture browsers need before they'll play speech
+        speak(greeting, greetingId);
+      }, 1100);
+    },
+    [speak]
+  );
 
-    const storedMute = localStorage.getItem("rp_tts_muted") === "1";
-    mutedRef.current = storedMute;
-    setMuted(storedMute);
-
-    setStarted(true);
-    setSessionStart(Date.now());
+  // straight into the scene on arrival – no extra confirm step
+  useEffect(() => {
+    scheduleGreeting(INITIAL_GREETING_ID);
 
     // ask for the mic now so the first Space-hold isn't eaten by the permission prompt
     navigator.mediaDevices
@@ -1080,22 +1170,8 @@ function RoleplayChat() {
         if (err?.name === "NotAllowedError") setMicError(MIC_BLOCKED_MSG);
       });
 
-    const r = roleRef.current;
-    const greeting = `Hello 👋 I am your ${r.title}. ${r.scenario} Let's begin our conversation.`;
-    const greetingId = uid();
-
-    setMessages([{ id: greetingId, role: "bot", content: "", streaming: true }]);
-
-    clearTimeout(greetTimerRef.current);
-    greetTimerRef.current = setTimeout(() => {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === greetingId ? { ...m, content: greeting, streaming: false } : m
-        )
-      );
-      speak(greeting, greetingId);
-    }, 1100);
-  }, [speak]);
+    return () => clearTimeout(greetTimerRef.current);
+  }, [scheduleGreeting]);
 
   const endSession = () => {
     releaseHold(true);
@@ -1118,15 +1194,16 @@ function RoleplayChat() {
     stopSpeaking();
     setInput("");
     closeSummary();
-    startedRef.current = false;
-    beginSession();
+
+    const greetingId = `greeting-${uid()}`;
+    setMessages([{ id: greetingId, role: "bot", content: "", streaming: true }]);
+    setSessionStart(Date.now());
+    scheduleGreeting(greetingId);
   };
 
   const toggleMute = () => {
-    const next = !mutedRef.current;
-    mutedRef.current = next;
-    setMuted(next);
-    localStorage.setItem("rp_tts_muted", next ? "1" : "0");
+    const next = !readMuted();
+    writeMuted(next);
     if (next) stopSpeaking();
   };
 
@@ -1149,14 +1226,6 @@ function RoleplayChat() {
           releaseHold(true);
         } else if (summaryOpenRef.current) {
           closeSummary();
-        }
-        return;
-      }
-
-      if (!startedRef.current) {
-        if (e.code === "Enter" || e.code === "Space") {
-          e.preventDefault();
-          beginSession();
         }
         return;
       }
@@ -1197,7 +1266,7 @@ function RoleplayChat() {
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [beginSession, closeSummary, releaseHold, startHold]);
+  }, [closeSummary, releaseHold, startHold]);
 
   // ============================================
   // CLEANUP ON LEAVE
@@ -1241,8 +1310,8 @@ function RoleplayChat() {
   };
 
   useEffect(() => {
-    if (inputMode === "text" && started) inputRef.current?.focus();
-  }, [inputMode, started]);
+    if (inputMode === "text") inputRef.current?.focus();
+  }, [inputMode]);
 
   // ============================================
   // DERIVED
@@ -1256,20 +1325,21 @@ function RoleplayChat() {
         ? "speaking"
         : "idle";
 
+  // only true after a real failed connection attempt – an idle/closed socket is normal
+  const offline = connectFailures > 0;
+
   const statusLabel =
-    connection === "offline"
-      ? "Reconnecting to server…"
-      : phase === "listening"
-        ? holding
-          ? "Listening to you…"
-          : "Wrapping up…"
-        : phase === "thinking"
-          ? `${role.title} is thinking…`
-          : phase === "speaking"
-            ? `${role.title} is speaking`
-            : started
-              ? "Your turn to speak"
-              : "Ready when you are";
+    phase === "listening"
+      ? holding
+        ? "Listening to you…"
+        : "Wrapping up…"
+      : phase === "thinking"
+        ? `${role.title} is thinking…`
+        : phase === "speaking"
+          ? `${role.title} is speaking`
+          : offline
+            ? "Can't reach the server — retrying…"
+            : "Your turn to speak";
 
   const stats = useMemo(() => {
     const userMessages = messages.filter((m) => m.role === "user");
@@ -1371,7 +1441,7 @@ function RoleplayChat() {
                     key={phrase}
                     type="button"
                     onClick={() => sendText(phrase, "text")}
-                    disabled={!started || isProcessing || listening}
+                    disabled={isProcessing || listening}
                     className="rounded-xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-2.5 text-left text-sm text-slate-300 transition hover:border-cyan-400/30 hover:bg-cyan-400/[0.06] hover:text-white disabled:pointer-events-none disabled:opacity-40"
                   >
                     “{phrase}”
@@ -1385,7 +1455,6 @@ function RoleplayChat() {
             <button
               type="button"
               onClick={endSession}
-              disabled={!started}
               className="flex w-full items-center justify-center gap-2 rounded-2xl border border-white/10 bg-white/[0.04] py-3 text-sm font-bold text-slate-200 transition hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-100 disabled:opacity-40"
             >
               <Flag className="h-4 w-4" />
@@ -1424,7 +1493,7 @@ function RoleplayChat() {
               >
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    connection === "offline" ? "bg-amber-400" : PHASE_DOT[phase]
+                    offline && phase === "idle" ? "bg-amber-400" : PHASE_DOT[phase]
                   }`}
                 />
                 {statusLabel}
@@ -1432,16 +1501,15 @@ function RoleplayChat() {
             </div>
 
             <div className="ml-auto flex items-center gap-2">
-              {connection !== "online" && (
+              {offline && (
                 <span className="hidden items-center gap-1.5 rounded-full border border-amber-400/20 bg-amber-400/10 px-3 py-1 text-xs font-semibold text-amber-200 sm:inline-flex">
                   <WifiOff className="h-3.5 w-3.5" />
-                  {connection === "connecting" ? "Connecting" : "Offline"}
+                  Offline
                 </span>
               )}
               <button
                 type="button"
                 onClick={endSession}
-                disabled={!started}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-bold text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-40 lg:hidden"
               >
                 <Flag className="h-3.5 w-3.5" />
@@ -1457,14 +1525,12 @@ function RoleplayChat() {
             className="rp-scroll min-h-0 flex-1 overflow-y-auto"
           >
             <div className="mx-auto max-w-3xl space-y-6 px-4 py-8 sm:px-6">
-              {started && (
-                <div className="flex justify-center">
-                  <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 py-1.5 text-xs text-slate-400">
-                    <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-                    Scene started · mistakes are welcome here
-                  </div>
+              <div className="flex justify-center">
+                <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 py-1.5 text-xs text-slate-400">
+                  <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+                  Scene started · mistakes are welcome here
                 </div>
-              )}
+              </div>
 
               {messages.map((message, index) =>
                 message.role === "bot" ? (
@@ -1702,14 +1768,6 @@ function RoleplayChat() {
         </section>
 
         {/* ================= OVERLAYS ================= */}
-        {!started && (
-          <IntroOverlay
-            role={role}
-            speechSupported={speechSupported}
-            onStart={beginSession}
-          />
-        )}
-
         {showSummary && (
           <SummaryOverlay
             role={role}
@@ -2010,98 +2068,6 @@ function SessionClock({
 // ============================================
 // OVERLAYS
 // ============================================
-
-function IntroOverlay({
-  role,
-  speechSupported,
-  onStart,
-}: {
-  role: Role;
-  speechSupported: boolean;
-  onStart: () => void;
-}) {
-  return (
-    <div className="rp-scroll absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#050816]/75 p-4 backdrop-blur-md">
-      <div className="rp-in relative my-auto w-full max-w-lg overflow-hidden rounded-[32px] border border-white/10 bg-gradient-to-b from-white/[0.09] to-white/[0.02] p-7 text-center shadow-[0_40px_120px_-20px_rgba(0,0,0,0.8)] sm:p-9">
-        <div className="absolute -top-24 left-1/2 h-48 w-72 -translate-x-1/2 rounded-full bg-blue-500/25 blur-3xl" />
-
-        <div className="relative">
-          <div className="rp-float mx-auto grid h-28 w-28 place-items-center rounded-[34px] border border-white/15 bg-gradient-to-br from-blue-500/30 via-indigo-500/20 to-cyan-400/30 text-6xl shadow-[0_20px_60px_-10px_rgba(59,130,246,0.6)]">
-            {role.avatar}
-          </div>
-
-          <div className="mt-6 inline-flex items-center gap-2 rounded-full border border-cyan-400/20 bg-cyan-400/10 px-3 py-1 text-[11px] font-bold uppercase tracking-[0.2em] text-cyan-300">
-            <Sparkles className="h-3.5 w-3.5" />
-            Live roleplay
-          </div>
-
-          <h1 className="mt-4 text-3xl font-black tracking-tight sm:text-4xl">
-            {role.title}
-          </h1>
-          <p className="mt-3 leading-relaxed text-slate-400">{role.scenario}</p>
-
-          <div className="mt-6 flex items-start gap-3 rounded-2xl border border-cyan-400/15 bg-cyan-400/[0.05] p-4 text-left">
-            <Target className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
-            <p className="text-sm leading-relaxed text-slate-300">
-              <span className="font-semibold text-white">Your goal: </span>
-              {role.instruction}
-            </p>
-          </div>
-
-          {speechSupported ? (
-            <div className="mt-6 grid grid-cols-3 gap-3 text-xs text-slate-400">
-              <Step n={1} title="Hold">
-                <span className="[@media(pointer:coarse)]:hidden">Space</span>
-                <span className="hidden [@media(pointer:coarse)]:inline">the mic</span>
-              </Step>
-              <Step n={2} title="Speak">naturally</Step>
-              <Step n={3} title="Release">to send</Step>
-            </div>
-          ) : (
-            <p className="mt-6 rounded-2xl border border-amber-400/20 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
-              Voice input isn&apos;t available in this browser — you can still
-              type. Use Chrome or Edge to talk out loud.
-            </p>
-          )}
-
-          <button
-            type="button"
-            onClick={onStart}
-            autoFocus
-            className="group mt-8 flex w-full items-center justify-center gap-3 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-500 py-4 text-lg font-black text-white shadow-[0_20px_50px_-10px_rgba(34,211,238,0.5)] transition hover:scale-[1.02] hover:brightness-110"
-          >
-            Enter the scene
-            <ArrowRight className="h-5 w-5 transition group-hover:translate-x-1" />
-          </button>
-
-          <p className="mt-3 text-xs text-slate-500">
-            or press <Kbd>Enter</Kbd> · your browser will ask for the microphone
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function Step({
-  n,
-  title,
-  children,
-}: {
-  n: number;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="rounded-2xl border border-white/[0.07] bg-white/[0.03] px-2 py-3">
-      <div className="mx-auto mb-2 grid h-6 w-6 place-items-center rounded-full bg-white/10 text-[11px] font-bold text-white">
-        {n}
-      </div>
-      <div className="font-semibold text-slate-200">{title}</div>
-      <div>{children}</div>
-    </div>
-  );
-}
 
 function SummaryOverlay({
   role,
