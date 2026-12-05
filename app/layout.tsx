@@ -68,7 +68,7 @@ export default function RootLayout({
       </head>
 
       <body>{children}
-        {isLoggedIn && pathname !== "/role-play" && <FloatingFixButton />}
+        {isLoggedIn && !pathname?.startsWith("/role-play") && <FloatingFixButton />}
       </body>
     </html>
   );

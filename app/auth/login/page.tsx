@@ -3,8 +3,14 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { signIn } from "@/services/auth";
+import { signIn, SignInError } from "@/services/auth";
 import { useGoogleLogin } from "@/services/googleAuthService";
+import {
+  MAX_LOGIN_ATTEMPTS,
+  clearThrottle,
+  getThrottle,
+  recordFailedAttempt,
+} from "@/services/loginThrottle";
 
 export default function LoginPage() {
   const { loginWithGoogle, loading: googleLoading } = useGoogleLogin();
@@ -16,22 +22,43 @@ export default function LoginPage() {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
 
     setError(null);
+
+    if (getThrottle(email).locked) {
+      setLocked(true);
+      return;
+    }
+
     setLoading(true);
 
     try {
       const data = await signIn(email, password);
 
+      clearThrottle(email);
       localStorage.setItem("access_token", data.access_token);
       localStorage.setItem("refresh_token", data.refresh_token);
 
       router.push("/");
     } catch (err: any) {
-      setError(err.message);
+      if (err instanceof SignInError && err.isInvalidCredentials) {
+        const { attempts, locked: nowLocked } = recordFailedAttempt(email);
+        if (nowLocked) {
+          setLocked(true);
+          setPassword("");
+        } else {
+          const left = MAX_LOGIN_ATTEMPTS - attempts;
+          setError(
+            `${err.message}. ${left} attempt${left === 1 ? "" : "s"} left before your account is blocked.`
+          );
+        }
+      } else {
+        setError(err.message);
+      }
     } finally {
       setLoading(false);
     }
@@ -152,8 +179,33 @@ export default function LoginPage() {
           </p>
         </div>
 
+        {/* LOCKED */}
+        {locked && (
+          <div
+            className="mb-6 rounded-2xl
+            bg-red-500/10 border border-red-500/20
+            p-5 text-red-300 text-sm backdrop-blur-xl"
+          >
+            <p className="font-bold text-red-200 mb-2">
+              Account blocked
+            </p>
+            <p className="mb-4">
+              Too many failed login attempts for this account. Reset your
+              password to unlock it.
+            </p>
+            <Link
+              href="/auth/forgot-password"
+              className="inline-block w-full text-center py-3 rounded-xl
+              bg-gradient-to-r from-cyan-500 via-blue-500 to-violet-600
+              font-bold text-white"
+            >
+              Reset Password
+            </Link>
+          </div>
+        )}
+
         {/* ERROR */}
-        {error && (
+        {error && !locked && (
           <div
             className="mb-6 rounded-2xl 
             bg-red-500/10 border border-red-500/20 
@@ -176,7 +228,10 @@ export default function LoginPage() {
               required
               value={email}
               placeholder="user@example.com"
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                setLocked(getThrottle(e.target.value).locked);
+              }}
               className="w-full px-5 py-4 rounded-2xl 
               bg-white/[0.04] border border-white/10 
               text-white placeholder:text-slate-500
@@ -205,6 +260,7 @@ export default function LoginPage() {
               type="password"
               required
               value={password}
+              disabled={locked}
               placeholder="••••••••"
               onChange={(e) => setPassword(e.target.value)}
               className="w-full px-5 py-4 rounded-2xl 
@@ -219,14 +275,15 @@ export default function LoginPage() {
           {/* LOGIN BUTTON */}
           <button
             type="submit"
-            disabled={loading}
-            className="w-full py-4 rounded-2xl 
+            disabled={loading || locked}
+            className="w-full py-4 rounded-2xl
             bg-gradient-to-r from-cyan-500 via-blue-500 to-violet-600
             font-bold text-lg shadow-[0_20px_50px_rgba(59,130,246,0.35)]
             hover:scale-[1.02] hover:shadow-[0_20px_70px_rgba(59,130,246,0.55)]
-            transition-all duration-300 disabled:opacity-70"
+            transition-all duration-300 disabled:opacity-70
+            disabled:cursor-not-allowed disabled:hover:scale-100"
           >
-            {loading ? "Logging in..." : "Log In"}
+            {locked ? "Blocked" : loading ? "Logging in..." : "Log In"}
           </button>
         </form>
 

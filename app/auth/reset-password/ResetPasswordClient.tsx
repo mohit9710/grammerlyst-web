@@ -2,6 +2,7 @@
 
 import { useSearchParams, useRouter } from "next/navigation";
 import { useState } from "react";
+import { clearAllThrottles } from "@/services/loginThrottle";
 
 export default function ResetPasswordClient() {
   const searchParams = useSearchParams();
@@ -54,6 +55,7 @@ export default function ResetPasswordClient() {
         throw new Error(data.detail || "Reset failed");
       }
 
+      clearAllThrottles();
       setSuccess("Password reset successfully. You can now log in.");
       setPassword("");
       setConfirmPassword("");

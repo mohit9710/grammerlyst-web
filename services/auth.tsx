@@ -33,10 +33,22 @@ export async function signIn(
 
   if (!res.ok) {
     const error = await res.json().catch(() => null);
-    throw new Error(error?.detail || "Login failed");
+    throw new SignInError(error?.detail || "Login failed", res.status);
   }
 
   return res.json();
+}
+
+export class SignInError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+    this.name = "SignInError";
+  }
+
+  /** True when the server rejected the credentials (not a network/server fault). */
+  get isInvalidCredentials() {
+    return this.status === 400 || this.status === 401 || this.status === 403;
+  }
 }
 
 export async function signupUser(payload: SignupPayload) {
